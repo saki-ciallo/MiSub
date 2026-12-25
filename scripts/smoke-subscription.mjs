@@ -27,13 +27,10 @@ function assertNoLoopbackNodes(nodes, label) {
 function assertDnsMode(values, mode, label) {
     const servers = array(values);
     assert(servers.length > 0, `${label} has no DNS servers`);
-    if (mode === 'clean') {
-        assert(servers.every(server => /^udp:\/\//i.test(String(server))), `${label} clean mode is not plaintext UDP`);
-        assert(servers.every(server => !/^https?:\/\//i.test(String(server))), `${label} clean mode contains encrypted DNS`);
-    } else {
-        assert(servers.every(server => /^(?:https|tls):\/\//i.test(String(server))), `${label} polluted mode is not encrypted DNS`);
-        assert(servers.every(server => String(server).endsWith(`#${DNS_PROXY_GROUP}`)), `${label} polluted DNS is not proxied`);
-    }
+    // 境外解析统一为走代理出口的加密 DoH（IP 型地址免引导解析），
+    // clean/polluted 的差异仅在于 fallback 策略，不再降级为明文 UDP
+    assert(servers.every(server => /^(?:https|tls):\/\//i.test(String(server))), `${label} foreign DNS is not encrypted DoH`);
+    assert(servers.every(server => String(server).endsWith(`#${DNS_PROXY_GROUP}`)), `${label} foreign DNS is not proxied`);
 }
 
 export function validateClashConfig(config, mode) {
@@ -74,7 +71,21 @@ export function validateSingboxConfig(config, mode) {
 
     const domestic = array(dns.servers).filter(server => String(server?.tag || '').startsWith('dns-cn-'));
     const foreign = array(dns.servers).filter(server => String(server?.tag || '').startsWith('dns-foreign-'));
-    assert(domestic.length > 0 && domestic.every(server => server.type === 'udp' && server.detour === 'DIRECT'), 'sing-box domestic DNS path is not direct plaintext');
+    // 国内 DNS 不再写 detour（detour 到裸 DIRECT 会让 sing-box 启动报错），
+    // 改为由 route.rules 把国内 DNS 服务器 IP 以 /32 直连。
+    assert(
+        domestic.length > 0 && domestic.every(server => server.type === 'udp' && !server.detour),
+        'sing-box domestic DNS path must be plain UDP without detour'
+    );
+    const directCidrs = array(config.route?.rules)
+        .filter(rule => rule?.outbound === 'DIRECT')
+        .flatMap(rule => array(rule.ip_cidr));
+    for (const server of domestic) {
+        assert(
+            server.server && directCidrs.includes(`${server.server}/32`),
+            `sing-box domestic DNS ${server.tag} is not routed DIRECT by ip_cidr`
+        );
+    }
     assertDnsMode(foreign.map(server => `${server.type}://${server.server}${server.detour === DNS_PROXY_GROUP ? `#${DNS_PROXY_GROUP}` : ''}`), mode, 'sing-box foreign DNS');
     assert(foreign.every(server => server.detour === DNS_PROXY_GROUP), 'sing-box foreign DNS is not proxied');
 

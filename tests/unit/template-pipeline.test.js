@@ -64,6 +64,55 @@ MATCH,节点选择
         expect(trojan).toBeDefined();
     });
 
+    it('switches every template rule set download field by sing-box version', () => {
+        const template = `
+ruleset=节点选择,https://example.com/custom-rules.srs
+[Proxy Group]
+节点选择 = select, HK-01, DIRECT
+
+[Rule]
+GEOIP,CN,DIRECT
+GEOSITE,google,节点选择
+MATCH,节点选择
+        `;
+        const options = {
+            proxies: [
+                {
+                    name: 'HK-01',
+                    type: 'trojan',
+                    server: '1.1.1.1',
+                    port: 443,
+                    password: 'test-password',
+                },
+            ],
+        };
+        const modern = JSON.parse(renderSingboxFromIniTemplate(template, options));
+        const legacy = JSON.parse(
+            renderSingboxFromIniTemplate(template, { ...options, singboxLegacy: true })
+        );
+
+        // DNS geosite-cn、模板远程规则集、geoip/geosite 隐含规则集都应覆盖。
+        expect(modern.route.rule_set.map((ruleSet) => ruleSet.tag)).toEqual(
+            expect.arrayContaining(['geosite-cn', 'geoip-cn', 'geosite-google'])
+        );
+        expect(modern.route.rule_set.length).toBeGreaterThanOrEqual(4);
+        expect(
+            modern.route.rule_set.every(
+                (ruleSet) =>
+                    ruleSet.http_client?.detour === '🌐 DNS 出口' &&
+                    !Object.hasOwn(ruleSet, 'download_detour')
+            )
+        ).toBe(true);
+        expect(legacy.route.rule_set).toHaveLength(modern.route.rule_set.length);
+        expect(
+            legacy.route.rule_set.every(
+                (ruleSet) =>
+                    ruleSet.download_detour === '🌐 DNS 出口' &&
+                    !Object.hasOwn(ruleSet, 'http_client')
+            )
+        ).toBe(true);
+    });
+
     it('uses SIP003 v2ray-plugin fields instead of an invalid Shadowsocks transport', () => {
         const rendered = renderSingboxFromIniTemplate(
             `
@@ -389,6 +438,80 @@ MATCH,节点选择
         expect(rendered).toContain('🚀 节点选择 = select');
     });
 
+    it('resolves ACL4SSR regex filters to explicit Surge policy group members', () => {
+        const template = [
+            '[custom]',
+            'custom_proxy_group=Auto`url-test`^(?!.*FREE).*`http://www.gstatic.com/generate_204`300,,50',
+            'custom_proxy_group=Fallback`fallback`[]JP-01`^(?!.*FREE).*`http://www.gstatic.com/generate_204`300,,50',
+            'custom_proxy_group=Balance`load-balance`.*US.*`http://www.gstatic.com/generate_204`300,,50',
+            'custom_proxy_group=PlainAuto`url-test`[]JP-01`[]US-01`http://www.gstatic.com/generate_204`300,,50',
+            'custom_proxy_group=PlainBalance`load-balance`[]US-01`[]JP-01',
+            'custom_proxy_group=Manual`select`[]JP-01`[]DIRECT',
+        ].join('\n');
+        const rendered = renderSurgeFromIniTemplate(template, {
+            proxies: [
+                { name: 'US-01', type: 'trojan', server: '1.2.3.4', port: 443, password: 'test' },
+                { name: 'JP-01', type: 'trojan', server: '1.2.3.5', port: 443, password: 'test' },
+                {
+                    name: 'FREE-US-01',
+                    type: 'trojan',
+                    server: '1.2.3.6',
+                    port: 443,
+                    password: 'test',
+                },
+            ],
+            targetFormat: 'surge',
+            ruleLevel: 'none',
+            customDnsOverride: 'test-dns',
+        });
+
+        expect(rendered).toContain(
+            'Auto = url-test, US-01, JP-01, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50'
+        );
+        expect(rendered).toContain(
+            'Fallback = fallback, JP-01, US-01, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50'
+        );
+        expect(rendered).toContain(
+            'Balance = load-balance, US-01, FREE-US-01, url=http://www.gstatic.com/generate_204, interval=300'
+        );
+        expect(rendered).toContain(
+            'PlainAuto = url-test, JP-01, US-01, url=http://www.gstatic.com/generate_204, interval=300, tolerance=50'
+        );
+        expect(rendered).toContain('PlainBalance = load-balance, US-01, JP-01');
+        expect(rendered).toContain('Manual = select, JP-01, DIRECT');
+        expect(rendered).not.toContain('policy-path=');
+    });
+
+    it('should render wireguard local addresses as string ip / ipv6 in clash output', () => {
+        // Clash/Mihomo 的 ip / ipv6 是字符串字段；数组会让整份配置校验失败
+        const nodeList =
+            'wireguard://privatekey@188.114.97.82:2408?publickey=peerpub&address=172.16.0.2%2C2606%3A4700%3A110%3A81cf%3Aafd6%3A7564%3Ae1f3%3A2827#WG-01';
+        const template = `
+[Proxy Group]
+节点选择 = select, WG-01, DIRECT
+
+[Rule]
+MATCH,节点选择
+        `;
+
+        const clash = yaml.load(
+            renderClashFromIniTemplate(template, { nodeList, targetFormat: 'clash' })
+        );
+        const clashWg = clash.proxies.find((proxy) => proxy.type === 'wireguard');
+        expect(clashWg.ip).toBe('172.16.0.2');
+        expect(clashWg.ipv6).toBe('2606:4700:110:81cf:afd6:7564:e1f3:2827');
+
+        // sing-box 的 local_address 是列表，多地址形状应保持不变
+        const singbox = JSON.parse(
+            renderSingboxFromIniTemplate(template, { nodeList, targetFormat: 'singbox' })
+        );
+        const singboxWg = singbox.outbounds.find((outbound) => outbound.type === 'wireguard');
+        expect(singboxWg.local_address).toEqual([
+            '172.16.0.2',
+            '2606:4700:110:81cf:afd6:7564:e1f3:2827',
+        ]);
+    });
+
     it('should render loon and quanx config sections from ACL4SSR custom template', () => {
         const builtinTemplate = getBuiltinTemplate('clash_acl4ssr_full');
         const nodeList = [
@@ -420,7 +543,7 @@ MATCH,节点选择
         expect(loonRendered).toContain('reality=true');
         expect(loonRendered).toContain('WG-01 = wireguard');
         expect(loonRendered).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list, policy=🤖 AI 服务, enabled=true`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list, policy=🤖 AI 服务, enabled=true`
         );
         expect(loonRendered).toContain('🚀 节点选择 = select');
         expect(quanxRendered).toContain('[server_local]');
@@ -434,13 +557,13 @@ MATCH,节点选择
             'vmess=1.2.3.6:443, method=none, password=uuid-5678, obfs=ws,'
         );
         expect(quanxRendered).toContain(
-            `filter_remote, https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list, tag=🤖 AI 服务, force-policy=🤖 AI 服务, update-interval=86400, enabled=true`
+            `filter_remote, https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list, tag=🤖 AI 服务, force-policy=🤖 AI 服务, update-interval=86400, enabled=true`
         );
         expect(quanxRendered).toContain('static=🚀 节点选择');
-        expect(surgeRendered).not.toContain('SG-01 = vless');
+        expect(surgeRendered).toContain('🇸🇬 SG-01 = vless, 1.2.3.7, 443, username=uuid-9999');
         expect(surgeRendered).toContain('WG-01 = wireguard');
         expect(surgeRendered).toContain(
-            `RULE-SET,https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list,🤖 AI 服务`
+            `RULE-SET,https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Ruleset/OpenAi.list,🤖 AI 服务`
         );
         expect(surgeRendered).toContain('🚀 节点选择 = select');
     });
@@ -521,7 +644,7 @@ custom_proxy_group=TestGroup`,
         );
     });
 
-    it('should skip vless nodes when rendering Surge configs', () => {
+    it('should render vless nodes in Surge configs', () => {
         const surgeRendered = renderSurgeFromIniTemplate(
             `
 [Proxy]
@@ -533,9 +656,11 @@ custom_proxy_group=TestGroup`,
             }
         );
 
-        expect(surgeRendered).not.toContain('SG-01 = vless');
-        expect(surgeRendered).not.toContain('grpc-service-name=edge');
-        expect(surgeRendered).not.toContain('reality=true');
+        expect(surgeRendered).toContain('🇸🇬 SG-01 = vless, 1.2.3.7, 443, username=uuid-9999');
+        expect(surgeRendered).toContain('reality-public-key=testpublickey');
+        expect(surgeRendered).toContain('reality-short-id=abcd');
+        expect(surgeRendered).toContain('grpc=true');
+        expect(surgeRendered).toContain('grpc-service-name=edge');
     });
 
     it('should render QuanX DNS using syntax accepted by Quantumult X', () => {
@@ -709,10 +834,18 @@ custom_proxy_group=TestGroup`;
                 String(url).includes('/Clash/Providers/Ruleset/YouTube.yaml')
             )
         ).toBe(true);
+        // 国内直连规则源使用 ACL4SSR ChinaDomain（请求方地理决定 gh-proxy/raw 链路）
+        expect(providerUrls.some((url) => String(url).includes('/Clash/ChinaDomain.list'))).toBe(
+            true
+        );
         expect(
-            providerUrls.some((url) => String(url).includes('/Clash/Providers/ProxyGFWlist.yaml'))
+            Object.values(providers).some(
+                (provider) =>
+                    provider.url.includes('/Clash/ChinaDomain.list') &&
+                    provider.behavior === 'classical' &&
+                    provider.format === 'text'
+            )
         ).toBe(true);
-        expect(providerUrls.some((url) => String(url).includes('/Clash/BanAD.list'))).toBe(true);
         expect(
             Object.values(providers).some(
                 (provider) =>
@@ -742,10 +875,10 @@ custom_proxy_group=🚀 节点选择\`select\`[]DIRECT\`.*
         );
 
         expect(providerUrls).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/Telegram.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/Telegram.yaml`
         );
         expect(providerUrls).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ProxyGFWlist.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ProxyGFWlist.yaml`
         );
     });
 
@@ -777,10 +910,10 @@ custom_proxy_group=🚀 节点选择\`select\`[]DIRECT\`.*
         );
 
         expect(providerUrls).not.toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/LocalAreaNetwork.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/LocalAreaNetwork.yaml`
         );
         expect(providerUrls).not.toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/BanAD.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Ruleset/BanAD.yaml`
         );
         expect(localAreaProvider).toMatchObject({
             behavior: 'classical',
@@ -817,16 +950,16 @@ custom_proxy_group=🚀 节点选择\`select\`[]DIRECT\`.*
         const providerUrls = providers.map((provider) => provider.url);
 
         expect(providerUrls).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaCompanyIp.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaCompanyIp.yaml`
         );
         expect(providerUrls).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaIp.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaIp.yaml`
         );
         expect(providerUrls).toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaIpV6.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/ChinaIpV6.yaml`
         );
         expect(providerUrls).not.toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/ChinaCompanyIp.list`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/ChinaCompanyIp.list`
         );
 
         for (const provider of providers) {
@@ -858,7 +991,7 @@ custom_proxy_group=📥 下载服务\`select\`[]🚀 节点选择\`[]DIRECT
         );
 
         expect(Object.values(providers).map((provider) => provider.url)).not.toContain(
-            `https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Download.yaml`
+            `https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/Providers/Download.yaml`
         );
         expect(downloadProvider).toMatchObject({
             behavior: 'classical',
@@ -935,5 +1068,99 @@ custom_proxy_group=🤖 AI 服务\`select\`[]🚀 节点选择\`[]DIRECT
             path: './ruleset/ai_0.list',
         });
         expect(parsed.rules).toContain('RULE-SET,ai_0,🤖 AI 服务');
+    });
+
+    it('keeps the jsDelivr revision separator for blackmatrix7 providers (@sha, not /sha)', () => {
+        // media_ai 模板引用 blackmatrix7 Claude.list（raw），解析时镜像为 jsDelivr；
+        // jsDelivr 的修订分隔符必须为 @，斜杠形式会把 SHA 当作默认分支路径（404）
+        const builtinTemplate = getBuiltinTemplate('clash_misub_media_ai');
+        const rendered = renderClashFromIniTemplate(builtinTemplate.content, {
+            nodeList: ['trojan://password@1.2.3.4:443#HK-01'],
+            targetFormat: 'clash',
+        });
+        const urls = Object.values(yaml.load(rendered)['rule-providers'] || {})
+            .map((provider) => provider.url)
+            .filter((url) => String(url).includes('ios_rule_script'));
+
+        expect(urls.length).toBeGreaterThan(0);
+        for (const url of urls) {
+            expect(url).toMatch(/ios_rule_script@[0-9a-f]{40}\//);
+            expect(url).not.toMatch(/ios_rule_script\/[0-9a-f]{40}\//);
+            expect(url).not.toContain('raw.githubusercontent.com');
+        }
+    });
+
+    it('routes rule sources through gh-proxy for mainland requesters and keeps direct access otherwise', () => {
+        const builtinTemplate = getBuiltinTemplate('clash_acl4ssr_lite');
+        const nodeList = ['trojan://password@1.2.3.4:443#HK-01'];
+
+        const foreign = yaml.load(
+            renderClashFromIniTemplate(builtinTemplate.content, {
+                nodeList,
+                targetFormat: 'clash',
+            })
+        );
+        const foreignUrls = Object.values(foreign['rule-providers'] || {}).map((p) => p.url);
+        expect(
+            foreignUrls.some((url) =>
+                String(url).startsWith('https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/')
+            )
+        ).toBe(true);
+        expect(foreignUrls.some((url) => String(url).includes('gh-proxy.org'))).toBe(false);
+
+        const mainland = yaml.load(
+            renderClashFromIniTemplate(builtinTemplate.content, {
+                nodeList,
+                targetFormat: 'clash',
+                isChinaClient: true,
+            })
+        );
+        const mainlandUrls = Object.values(mainland['rule-providers'] || {}).map((p) => p.url);
+        expect(
+            mainlandUrls.filter((url) =>
+                String(url).startsWith(
+                    'https://gh-proxy.org/https://raw.githubusercontent.com/ACL4SSR/'
+                )
+            ).length
+        ).toBe(mainlandUrls.length);
+
+        const surge = renderSurgeFromIniTemplate(builtinTemplate.content, {
+            nodeList,
+            targetFormat: 'surge',
+            isChinaClient: true,
+        });
+        expect(surge).toContain(
+            `RULE-SET,https://gh-proxy.org/https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/ChinaDomain.list,🎯 全球直连`
+        );
+
+        const quanx = renderQuanxFromIniTemplate(builtinTemplate.content, {
+            nodeList,
+            targetFormat: 'quanx',
+            isChinaClient: true,
+        });
+        expect(quanx).toContain(
+            `filter_remote, https://gh-proxy.org/https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/${PINNED_RULE_REVISIONS.ACL4SSR}/Clash/BanAD.list, tag=🛑 广告拦截`
+        );
+    });
+
+    it('preserves VLESS Encryption in Surge and Loon template renderers', () => {
+        const encryption =
+            'mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.50-0-3333.ptjHQxBQxTJ9MWr2cd5qWIflBSACHOevTauCQwa_71U';
+        const nodeList = `vless://00000000-0000-4000-8000-000000000000@example.invalid:443?encryption=${encryption}&security=tls&type=ws&host=edge.example.invalid&path=%2Fws#VLESS-ENC`;
+        const template = `
+[Proxy]
+custom_proxy_group=TestGroup`;
+
+        const surge = renderSurgeFromIniTemplate(template, { nodeList, targetFormat: 'surge' });
+        expect(surge).toContain('VLESS-ENC = vless, example.invalid, 443');
+        expect(surge).toContain(`encryption=${encryption}`);
+
+        const loon = renderLoonFromIniTemplate(template, { nodeList, targetFormat: 'loon' });
+        expect(loon).toContain('encryption-mode=native');
+        expect(loon).toContain('encryption-rtt=0rtt');
+        expect(loon).not.toContain('encryption-padding=');
+        expect(loon).toContain(
+            'encryption-public-keys=ptjHQxBQxTJ9MWr2cd5qWIflBSACHOevTauCQwa_71U'
+        );
     });
 });
